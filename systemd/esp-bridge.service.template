@@ -11,12 +11,12 @@ SupplementaryGroups=dialout
 LoadCredential=token:/etc/esp-bridge/token
 
 # Bind ONLY to your NetBird interface (wt0) so nothing is exposed on LAN or WAN!
+# Reads the bearer token automatically from systemd's LoadCredential (CREDENTIALS_DIRECTORY/token).
 ExecStart=/usr/local/bin/esp-bridge \
     --port /dev/esp32_lora \
     --chip esp32s3 \
     --bind-iface wt0 \
-    --listen-port 8765 \
-    --token-file %d/token
+    --listen-port 8765
 
 Restart=always
 RestartSec=2

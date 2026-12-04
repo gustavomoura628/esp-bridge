@@ -106,8 +106,7 @@ ExecStart=/usr/local/bin/esp-bridge \\
     --port /dev/$SYMLINK_NAME \\
     --chip $CHIP \\
     --bind-iface $IFACE \\
-    --listen-port $LISTEN_PORT \\
-    --token-file %d/token
+    --listen-port $LISTEN_PORT
 Restart=always
 RestartSec=2
 

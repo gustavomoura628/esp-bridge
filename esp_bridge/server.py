@@ -547,6 +547,15 @@ def _load_token(args: argparse.Namespace) -> str:
         if len(tok) < 16:
             raise SystemExit("ERROR: token file must contain at least 16 characters")
         return tok
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir:
+        cred_path = os.path.join(cred_dir, "token")
+        if os.path.isfile(cred_path):
+            with open(cred_path, "r", encoding="utf-8") as f:
+                tok = f.read().strip()
+            if len(tok) < 16:
+                raise SystemExit("ERROR: systemd credential 'token' must be at least 16 characters")
+            return tok
     tok = (args.token or os.environ.get("ESP_BRIDGE_TOKEN", "")).strip()
     if not tok:
         raise SystemExit(
