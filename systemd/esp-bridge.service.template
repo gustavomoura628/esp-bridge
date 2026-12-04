@@ -1,0 +1,55 @@
+[Unit]
+Description=Hardened ESP32 Remote Serial & Flash Bridge
+After=network-online.target netbird.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Unprivileged ephemeral user — zero access to your home directory or other files
+DynamicUser=yes
+SupplementaryGroups=dialout
+LoadCredential=token:/etc/esp-bridge/token
+
+# Bind ONLY to your NetBird interface (wt0) so nothing is exposed on LAN or WAN!
+ExecStart=/usr/local/bin/esp-bridge \
+    --port /dev/esp32_lora \
+    --chip esp32s3 \
+    --bind-iface wt0 \
+    --listen-port 8765 \
+    --token-file %d/token
+
+Restart=always
+RestartSec=2
+
+# --- Hardening sandbox ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateUsers=no
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io
+
+# Restrict device access strictly to the pinned ESP32 serial node (and /dev/null /dev/urandom)
+DevicePolicy=closed
+DeviceAllow=/dev/esp32_lora rw
+DeviceAllow=/dev/ttyACM0 rw
+DeviceAllow=/dev/ttyACM1 rw
+
+[Install]
+WantedBy=multi-user.target

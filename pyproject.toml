@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "esp-bridge"
+version = "0.1.0"
+description = "Hardened, zero-shell remote serial & flashing bridge for ESP32 boards over NetBird / Tailscale"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "pyserial>=3.5",
+    "esptool>=4.7",
+]
+
+[project.scripts]
+esp-bridge = "esp_bridge.server:main"
+esp-remote = "esp_bridge.client:main"
+
+[tool.setuptools.packages.find]
+include = ["esp_bridge*"]
