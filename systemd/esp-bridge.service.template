@@ -5,28 +5,33 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Unprivileged ephemeral user — zero access to your home directory or other files
+# Unprivileged ephemeral user belonging ONLY to the dedicated esp-bridge-dev device group
 DynamicUser=yes
-SupplementaryGroups=dialout
+SupplementaryGroups=esp-bridge-dev
 LoadCredential=token:/etc/esp-bridge/token
+LogsDirectory=esp-bridge
+LogsDirectoryMode=0750
 
-# Bind ONLY to your NetBird interface (wt0) so nothing is exposed on LAN or WAN!
+# Bind ONLY to your NetBird interface (wt0) — or use --host 127.0.0.1 --trusted-proxies 127.0.0.1,::1 behind ngrok.
 # Reads the bearer token automatically from systemd's LoadCredential (CREDENTIALS_DIRECTORY/token).
 ExecStart=/usr/local/bin/esp-bridge \
     --port /dev/esp32_lora \
     --chip esp32s3 \
     --bind-iface wt0 \
-    --listen-port 8765
+    --listen-port 8765 \
+    --audit-log /var/log/esp-bridge/audit.jsonl
 
 Restart=always
 RestartSec=2
 
 # --- Hardening sandbox ---
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
-PrivateUsers=no
 ProtectSystem=strict
 ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -34,22 +39,27 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=no
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=100.64.0.0/10
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=512
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io
 
-# Restrict device access strictly to the pinned ESP32 serial node (and /dev/null /dev/urandom)
+# Restrict device access strictly to the detected tty driver family; DAC group `esp-bridge`
+# further pins access to ONLY the single udev-matched USB serial number!
 DevicePolicy=closed
 DeviceAllow=/dev/esp32_lora rw
-DeviceAllow=/dev/ttyACM0 rw
-DeviceAllow=/dev/ttyACM1 rw
+DeviceAllow=char-ttyACM rw
 
 [Install]
 WantedBy=multi-user.target

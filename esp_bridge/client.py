@@ -70,6 +70,7 @@ def _parse_json_or_raw(data: bytes) -> dict:
 
 def _discover_pio_segments(build_dir: Path, chip: str = "esp32s3") -> List[Tuple[str, Path]]:
     """Auto-detect PlatformIO or ESP-IDF flash segments from a build directory."""
+    root_resolved = build_dir.resolve()
     # 1. ESP-IDF flasher_args.json
     idf_args = build_dir / "flasher_args.json"
     if idf_args.exists():
@@ -77,7 +78,9 @@ def _discover_pio_segments(build_dir: Path, chip: str = "esp32s3") -> List[Tuple
         files = obj.get("flash_files", {})
         segs: List[Tuple[str, Path]] = []
         for off, rel in sorted(files.items(), key=lambda kv: int(kv[0], 0)):
-            p = build_dir / rel
+            p = (build_dir / rel).resolve()
+            if not p.is_relative_to(root_resolved):
+                raise SystemExit(f"Refusing path outside build_dir in flasher_args.json: {rel!r}")
             if not p.exists():
                 raise SystemExit(f"Missing ESP-IDF flash file: {p}")
             segs.append((off, p))
@@ -110,10 +113,14 @@ async def _run_monitor(
     parsed = urllib.parse.urlsplit(base_url)
     use_tls = parsed.scheme == "https"
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if use_tls else 80)
+    default_port = 443 if use_tls else 80
+    port = parsed.port or default_port
+    host_hdr = host if port == default_port else f"{host}:{port}"
     base_path = parsed.path.rstrip("/")
     qs = "?scrollback=0" if no_scrollback else ""
     ws_path = f"{base_path}/serial{qs}"
+    if any(c in ws_path or c in token or c in host_hdr for c in ("\r", "\n")):
+        raise SystemExit("ERROR: Invalid control characters in URL or token")
 
     ssl_ctx = ssl.create_default_context() if use_tls else None
     reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
@@ -121,7 +128,7 @@ async def _run_monitor(
     ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
     req_lines = [
         f"GET {ws_path} HTTP/1.1",
-        f"Host: {host}:{port}",
+        f"Host: {host_hdr}",
         "Upgrade: websocket",
         "Connection: Upgrade",
         f"Sec-WebSocket-Key: {ws_key}",
@@ -132,7 +139,7 @@ async def _run_monitor(
     writer.write(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
     await writer.drain()
 
-    resp_raw = await reader.readuntil(b"\r\n\r\n")
+    resp_raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15.0)
     status_line = resp_raw.split(b"\r\n", 1)[0].decode("latin-1")
     if " 101 " not in status_line:
         sys.stderr.write(f"WebSocket handshake failed: {status_line}\n")

@@ -1,12 +1,19 @@
-"""Compact, zero-CDN browser console served at GET / (optional convenience UI)."""
+"""Compact, zero-CDN, strict-CSP browser console served at GET /.
 
-WEB_UI_HTML = """<!doctype html>
+Security properties:
+- Uses per-request CSP nonce (no 'unsafe-inline' scripts or styles, zero inline event handlers).
+- Keeps Bearer token strictly in memory (no sessionStorage/localStorage).
+- Acquires a single-use 15-second WS ticket via POST /ws-ticket instead of putting the
+  long-lived Bearer token in the WebSocket URL query string.
+"""
+
+WEB_UI_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>esp-bridge Console</title>
-<style>
+<style nonce="__CSP_NONCE__">
   :root { color-scheme: dark; }
   body { margin:0; font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
          background:#0b1020; color:#e2e8f0; display:flex; flex-direction:column; height:100vh; }
@@ -26,6 +33,10 @@ WEB_UI_HTML = """<!doctype html>
   footer { padding:8px 14px; background:#111827; border-top:1px solid #1f2937;
            display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   #tx { flex:1; min-width:200px; }
+  #tok { width:220px; }
+  #off { width:82px; }
+  #bin { width:170px; }
+  .flbl { display:inline-flex; align-items:center; gap:4px; }
   #pill { font-size:12px; padding:3px 8px; border-radius:999px; background:#374151; }
   #pill.ok { background:#14532d; color:#86efac; }
 </style>
@@ -34,34 +45,30 @@ WEB_UI_HTML = """<!doctype html>
 <header>
   <strong>esp-bridge</strong>
   <span id="pill">disconnected</span>
-  <input id="tok" type="password" placeholder="Bearer token" style="width:220px">
-  <button class="primary" onclick="connectWs()">Connect</button>
-  <button onclick="doReset('hard')">Reset</button>
-  <button class="warn" onclick="doReset('bootloader')">Bootloader</button>
-  <button onclick="doInfo()">Chip Info</button>
-  <select id="baud" onchange="doBaud()">
+  <input id="tok" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer token">
+  <button id="btn-connect" class="primary">Connect</button>
+  <button id="btn-reset">Reset</button>
+  <button id="btn-boot" class="warn">Bootloader</button>
+  <button id="btn-info">Chip Info</button>
+  <select id="baud">
     <option>115200</option><option>230400</option><option>460800</option><option>921600</option>
   </select>
-  <label style="display:inline-flex;align-items:center;gap:4px">
-    Flash@<input id="off" value="0x10000" style="width:82px">
-    <input id="bin" type="file" accept=".bin" style="width:170px">
-  </label>
-  <button class="danger" onclick="doFlash()">Flash</button>
-  <button onclick="document.getElementById('term').textContent=''">Clear</button>
+  <label class="flbl">Flash@<input id="off" value="0x10000"><input id="bin" type="file" accept=".bin"></label>
+  <button id="btn-flash" class="danger">Flash</button>
+  <button id="btn-clear">Clear</button>
 </header>
 <div id="term"></div>
 <footer>
-  <input id="tx" placeholder="Send line to ESP32 serial (Enter to send)..." onkeydown="if(event.key==='Enter')sendLine()">
+  <input id="tx" autocomplete="off" placeholder="Send line to ESP32 serial (Enter to send)...">
   <select id="eol"><option value="\\n">LF</option><option value="\\r\\n">CRLF</option><option value="">Raw</option></select>
-  <button class="primary" onclick="sendLine()">Send</button>
+  <button id="btn-send" class="primary">Send</button>
   <label><input id="hex" type="checkbox"> Hex</label>
 </footer>
-<script>
+<script nonce="__CSP_NONCE__">
 let ws = null;
 const term = document.getElementById('term');
 const pill = document.getElementById('pill');
 const tokEl = document.getElementById('tok');
-tokEl.value = sessionStorage.getItem('esp_bridge_tok') || '';
 
 function append(text, cls) {
   const s = document.createElement('span');
@@ -72,16 +79,18 @@ function append(text, cls) {
   term.scrollTop = term.scrollHeight;
 }
 function hdrs(extra) {
-  const t = tokEl.value.trim();
-  sessionStorage.setItem('esp_bridge_tok', t);
-  return Object.assign({ 'Authorization': 'Bearer ' + t }, extra || {});
+  return Object.assign({ 'Authorization': 'Bearer ' + tokEl.value.trim() }, extra || {});
 }
-function connectWs() {
+async function connectWs() {
   if (ws) { try { ws.close(); } catch(e){} }
-  const t = tokEl.value.trim();
-  sessionStorage.setItem('esp_bridge_tok', t);
+  const r = await fetch('/ws-ticket', { method: 'POST', headers: hdrs() });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.ticket) {
+    append('[ws auth failed: ' + (j.error || r.status) + ']\\n', 'err');
+    return;
+  }
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-  ws = new WebSocket(proto + location.host + '/serial?token=' + encodeURIComponent(t));
+  ws = new WebSocket(proto + location.host + '/serial?ticket=' + encodeURIComponent(j.ticket));
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { pill.textContent = 'connected'; pill.className = 'ok'; append('[ws connected]\\n', 'sys'); };
   ws.onclose = (e) => { pill.textContent = 'disconnected (' + e.code + ')'; pill.className = ''; append('[ws closed]\\n', 'err'); };
@@ -107,7 +116,7 @@ function sendLine() {
 }
 async function doReset(mode) {
   append('[reset ' + mode + '...]\\n', 'sys');
-  const r = await fetch('/reset?mode=' + mode, { method:'POST', headers:hdrs() });
+  const r = await fetch('/reset?mode=' + encodeURIComponent(mode), { method:'POST', headers:hdrs() });
   append(await r.text() + '\\n', r.ok ? 'sys' : 'err');
 }
 async function doInfo() {
@@ -132,7 +141,21 @@ async function doFlash() {
   const j = await r.json().catch(() => ({}));
   append((j.output || JSON.stringify(j)) + '\\n', (r.ok && j.ok) ? 'sys' : 'err');
 }
+
+document.getElementById('btn-connect').addEventListener('click', connectWs);
+document.getElementById('btn-reset').addEventListener('click', () => doReset('hard'));
+document.getElementById('btn-boot').addEventListener('click', () => doReset('bootloader'));
+document.getElementById('btn-info').addEventListener('click', doInfo);
+document.getElementById('baud').addEventListener('change', doBaud);
+document.getElementById('btn-flash').addEventListener('click', doFlash);
+document.getElementById('btn-clear').addEventListener('click', () => { term.textContent = ''; });
+document.getElementById('btn-send').addEventListener('click', sendLine);
+document.getElementById('tx').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendLine(); });
 </script>
 </body>
 </html>
 """
+
+
+def render_web_ui(nonce: str) -> bytes:
+    return WEB_UI_TEMPLATE.replace("__CSP_NONCE__", nonce).encode("utf-8")

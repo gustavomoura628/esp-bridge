@@ -10,6 +10,7 @@ import asyncio
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -22,6 +23,8 @@ ALLOWED_FLASH_MODES = frozenset({"keep", "qio", "qout", "dio", "dout"})
 ALLOWED_FLASH_FREQS = frozenset({"keep", "80m", "40m", "26m", "20m"})
 ALLOWED_FLASH_SIZES = frozenset({"detect", "keep", "1MB", "2MB", "4MB", "8MB", "16MB"})
 SECTOR_SIZE = 4096
+MAX_READ_FLASH_BYTES = 4 * 1024 * 1024
+MAX_SUBPROC_OUTPUT_BYTES = 64 * 1024
 
 
 class ValidationError(ValueError):
@@ -39,7 +42,7 @@ def parse_offset(val: int | str) -> int:
         off = val
     elif isinstance(val, str):
         s = val.strip().lower()
-        if not re.fullmatch(r"(0x[0-9a-f]+|[0-9]+)", s):
+        if len(s) > 16 or not re.fullmatch(r"(0x[0-9a-f]+|[0-9]+)", s):
             raise ValidationError(f"Invalid flash offset: {val!r}")
         off = int(s, 0)
     else:
@@ -138,23 +141,76 @@ class HardenedEsptool:
     def _cmd_name(self, v5_name: str, v4_name: str, is_v5: bool) -> str:
         return v5_name if is_v5 else v4_name
 
-    async def _exec(self, args: List[str], timeout: float = 120.0) -> Tuple[int, str]:
+    def _verify_port_device(self) -> None:
+        real = os.path.realpath(self.port)
+        if not real.startswith("/dev/"):
+            raise RuntimeError(f"Refusing to run esptool on non-/dev path: {self.port}")
+        st = os.stat(real)
+        if not stat.S_ISCHR(st.st_mode):
+            raise RuntimeError(f"Refusing to run esptool on non-character device: {self.port}")
+
+    @staticmethod
+    def _scrub_output(text: str, tmp_dir: Optional[str] = None) -> str:
+        if tmp_dir:
+            text = text.replace(tmp_dir, "<tmp>")
+        text = re.sub(r"/opt/esp-bridge/[^\s\"']+", "<venv>", text)
+        text = re.sub(r"/home/[^/\s\"']+/[^\s\"']+", "<path>", text)
+        return text
+
+    async def _exec(
+        self,
+        args: List[str],
+        timeout: float = 120.0,
+        tmp_dir: Optional[str] = None,
+    ) -> Tuple[int, str]:
+        # Minimal allowlisted environment — NEVER inherit ESP_BRIDGE_TOKEN or CREDENTIALS_DIRECTORY!
+        safe_env = {
+            "PATH": "/opt/esp-bridge/venv/bin:/usr/local/bin:/usr/bin:/bin",
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+            "HOME": tmp_dir or "/tmp",
+            "TMPDIR": tmp_dir or "/tmp",
+        }
         cmd = [*self.base_cmd, *args]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             stdin=asyncio.subprocess.DEVNULL,
+            env=safe_env,
         )
+        chunks: List[bytes] = []
+        total = 0
+        truncated = False
+        assert proc.stdout is not None
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            async def _drain() -> None:
+                nonlocal total, truncated
+                while True:
+                    data = await proc.stdout.read(4096)
+                    if not data:
+                        break
+                    if total < MAX_SUBPROC_OUTPUT_BYTES:
+                        keep = data[: MAX_SUBPROC_OUTPUT_BYTES - total]
+                        chunks.append(keep)
+                        total += len(keep)
+                    else:
+                        truncated = True
+                await proc.wait()
+
+            await asyncio.wait_for(_drain(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
             return 124, f"esptool timed out after {timeout:.0f}s"
-        return proc.returncode or 0, stdout.decode("utf-8", errors="replace")
+
+        out = b"".join(chunks).decode("utf-8", errors="replace")
+        if truncated:
+            out += "\n[output truncated]"
+        return proc.returncode or 0, self._scrub_output(out, tmp_dir=tmp_dir)
 
     async def chip_info(self) -> dict:
+        self._verify_port_device()
         is_v5 = await self._detect_v5()
         t0 = time.monotonic()
         cmd = [
@@ -206,6 +262,7 @@ class HardenedEsptool:
             require_sector_aligned=True,
             check_esp_magic=check_magic,
         )
+        self._verify_port_device()
 
         is_v5 = await self._detect_v5()
         t0 = time.monotonic()
@@ -235,7 +292,7 @@ class HardenedEsptool:
                 args.append(f"0x{seg.offset:x}")
                 args.append(path)
 
-            rc, out = await self._exec(args, timeout=180.0)
+            rc, out = await self._exec(args, timeout=180.0, tmp_dir=tmp)
 
         return {
             "ok": rc == 0,
@@ -250,10 +307,13 @@ class HardenedEsptool:
         use_baud = baud if baud is not None else self.flash_baud
         if use_baud not in ALLOWED_FLASH_BAUDS:
             raise ValidationError(f"Unsupported flash baud {use_baud}")
+        if size > MAX_READ_FLASH_BYTES:
+            raise ValidationError(f"Single read-flash size capped at {MAX_READ_FLASH_BYTES} bytes (paginate for larger dumps)")
         if offset < 0 or size <= 0 or offset + size > self.max_flash_bytes:
             raise ValidationError(
                 f"Invalid read range 0x{offset:x}+0x{size:x} (max 0x{self.max_flash_bytes:x})"
             )
+        self._verify_port_device()
 
         is_v5 = await self._detect_v5()
         t0 = time.monotonic()
@@ -268,7 +328,7 @@ class HardenedEsptool:
                 f"0x{size:x}",
                 out_path,
             ]
-            rc, out = await self._exec(args, timeout=180.0)
+            rc, out = await self._exec(args, timeout=180.0, tmp_dir=tmp)
             data = b""
             if rc == 0 and os.path.exists(out_path):
                 with open(out_path, "rb") as f:
@@ -287,6 +347,7 @@ class HardenedEsptool:
     async def erase_flash(self, offset: Optional[int] = None, size: Optional[int] = None) -> dict:
         if not self.allow_erase:
             raise ValidationError("Flash erase is disabled by server policy")
+        self._verify_port_device()
         is_v5 = await self._detect_v5()
         t0 = time.monotonic()
         args = [

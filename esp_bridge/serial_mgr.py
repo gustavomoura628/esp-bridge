@@ -10,11 +10,24 @@ import asyncio
 import collections
 import json
 import os
+import stat
 import threading
 import time
 from typing import Callable, Deque, Optional, Set
 
 import serial
+
+MAX_SINGLE_WRITE_BYTES = 4096
+
+
+def verify_char_device(port: str) -> None:
+    """Verify the target path resolves to a character device under /dev/."""
+    real = os.path.realpath(port)
+    if not real.startswith("/dev/"):
+        raise RuntimeError(f"Refusing to open non-/dev path: {port}")
+    st = os.stat(real)
+    if not stat.S_ISCHR(st.st_mode):
+        raise RuntimeError(f"Refusing to open non-character device: {port}")
 
 ALLOWED_BAUDS = (
     9600,
@@ -173,13 +186,18 @@ class SerialManager:
     def write(self, data: bytes) -> int:
         if not data:
             return 0
-        with self._lock:
-            if self._paused or self._ser is None or not self._ser.is_open:
-                raise RuntimeError("Serial port is not currently open")
-            n = self._ser.write(data)
-            self._ser.flush()
-            self._tx_total += n
-            return n
+        total = 0
+        # Chunk writes so _lock is never held for long durations at 115200 baud
+        for i in range(0, len(data), MAX_SINGLE_WRITE_BYTES):
+            chunk = data[i : i + MAX_SINGLE_WRITE_BYTES]
+            with self._lock:
+                if self._paused or self._ser is None or not self._ser.is_open:
+                    raise RuntimeError("Serial port is not currently open")
+                n = self._ser.write(chunk)
+                self._ser.flush()
+                self._tx_total += n
+                total += n
+        return total
 
     def set_baud(self, baud: int) -> None:
         if baud not in ALLOWED_BAUDS:
@@ -235,6 +253,7 @@ class SerialManager:
                 time.sleep(0.1)
             if not os.path.exists(self.port):
                 raise RuntimeError(f"Serial device {self.port} not present")
+            verify_char_device(self.port)
 
             s = serial.Serial()
             s.port = self.port
@@ -292,6 +311,7 @@ class SerialManager:
         if not os.path.exists(self.port):
             return False
         try:
+            verify_char_device(self.port)
             s = serial.Serial()
             s.port = self.port
             s.baudrate = self.baud
@@ -302,6 +322,12 @@ class SerialManager:
             s.rts = False
             s.open()
             with self._lock:
+                if self._paused or self._stop.is_set():
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+                    return False
                 self._ser = s
                 self._connected = True
                 self._last_error = ""

@@ -16,21 +16,25 @@ Hardened, zero-shell remote **serial + flashing bridge** for sharing an ESP32 (s
 
 Even if your shared token is compromised, a client can **only** interact with the single pinned ESP32 board:
 
-- **Zero shell execution:** `esptool` is invoked strictly via `execve` (`create_subprocess_exec`) with hardcoded allowlisted flags (`chip`, `baud`, `flash_mode`, `flash_freq`, `flash_size`) and validated 4 KB-aligned flash offsets. Uploaded binaries are written inside an ephemeral `TemporaryDirectory` with fixed names (`seg_0.bin`, ...).
-- **Zero third-party web frameworks:** Built on pure Python stdlib `asyncio` HTTP/1.1 + RFC 6455 WebSocket (~600 lines total, easy to audit).
-- **Mandatory authentication:** 256-bit Bearer token checked in constant time (`hmac.compare_digest`) with per-IP brute-force rate limiting (`429 Too Many Requests`).
-- **Interface & device pinning:** Binds strictly to your NetBird VPN interface (`--bind-iface wt0`, never `0.0.0.0`) and opens only the single `udev`-pinned USB serial number (`/dev/esp32_lora`).
-- **Systemd sandbox:** `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `DevicePolicy=closed`.
+- **Zero shell execution:** `esptool` is invoked strictly via `execve` (`create_subprocess_exec`) with a minimal sanitized environment (never inherits tokens), hardcoded allowlisted flags (`chip`, `baud`, `flash_mode`, `flash_freq`, `flash_size`), validated 4 KB-aligned flash offsets, and scrubbed output.
+- **Zero third-party web frameworks:** Pure Python stdlib `asyncio` HTTP/1.1 + RFC 6455 WebSocket with pre-auth header-only parsing, global connection/WebSocket caps, Origin validation, per-request nonce CSP, and single-use IP-bound browser WS tickets (`POST /ws-ticket`).
+- **Mandatory authentication & audit logging:** 256-bit Bearer token checked in constant time (`hmac.compare_digest`), bounded per-client-IP rate limiting (with rightmost `X-Forwarded-For` support behind `--trusted-proxies`), and structured JSONL audit logs (`/var/log/esp-bridge/audit.jsonl` + `journald`) recording every connection, real client IP, endpoint, status, auth result, User-Agent, and bytes transferred — never logging tokens or query strings.
+- **Strict single-device & network isolation:** Dedicated `esp-bridge` system group (not shared `dialout`) pinned by USB VID:PID + hardware serial number via `udev`, plus a locked-down `systemd` sandbox (`DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `IPAddressDeny=any`, `MemoryMax=256M`, `DevicePolicy=closed`).
 
-## Quick Start (Both Houses over NetBird)
+## Quick Start (NetBird / Tailscale or `ngrok`)
 
 ### 1. Host Side (where the ESP32 is plugged in)
 
 **Option A — Hardened `systemd` install (recommended on Linux):**
 ```bash
+# Over NetBird / Tailscale (bind strictly to VPN interface):
 sudo ./scripts/install-linux.sh --iface wt0 --chip esp32s3
+
+# Or behind a local reverse proxy (ngrok / cloudflared — binds 127.0.0.1 + trusts localhost XFF):
+sudo ./scripts/install-linux.sh --local --chip esp32s3
+# Tip: when using ngrok, pass --inspect=false so localhost:4040 does not retain headers.
 ```
-*(Detects your plugged-in ESP32, pins `/dev/esp32_lora` by USB serial number, generates a 256-bit token in `/etc/esp-bridge/token`, and starts the sandboxed `esp-bridge.service` bound to your NetBird IP.)*
+*(Detects your plugged-in ESP32, pins `/dev/esp32_lora` by USB serial number under the dedicated `esp-bridge` group, generates a 256-bit token in `/etc/esp-bridge/token`, starts the sandboxed `esp-bridge.service`, and logs all activity to `/var/log/esp-bridge/audit.jsonl`.)*
 
 **Option B — Run manually in a terminal (no `sudo` needed):**
 ```bash
@@ -86,12 +90,13 @@ You can also open `http://<peer-netbird-ip>:8765` in a browser for a minimal bui
 
 ## API Reference
 
-All endpoints except `GET /health` and `GET /` require `Authorization: Bearer <token>` (WebSocket `/serial` also accepts `?token=<token>` for browsers).
+All endpoints except `GET /health` and `GET /` require `Authorization: Bearer <token>` (browsers call `POST /ws-ticket` first to obtain a single-use 15s IP-bound ticket for `WS /serial?ticket=...`).
 
 | Endpoint | Description |
 | :--- | :--- |
 | `GET /health` | Minimal liveness check (`{"ok": true}`) |
-| `GET /` | Minimal self-contained browser console (disable with `--no-web-ui`) |
+| `GET /` | Minimal self-contained browser console (strict nonce CSP; disable with `--no-web-ui`) |
+| `POST /ws-ticket` | Issue a single-use 15s IP-bound WebSocket upgrade ticket for browsers |
 | `GET /status` | Board presence, serial open state, baud, byte counters, active op |
 | `GET /chip-info` | Runs `esptool flash-id` and returns MAC, chip type, flash size |
 | `WS /serial` | Full-duplex binary WebSocket UART stream (with 32 KB scrollback & auto-reconnect) |
